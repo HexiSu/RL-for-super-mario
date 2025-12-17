@@ -38,24 +38,24 @@ from tqdm import tqdm
 class PPOConfig:
     """PPO 算法配置参数"""
     # 训练参数
-    total_timesteps: int = 10_000_000  # 总训练步数
-    rollout_steps: int = 256  # 每次rollout的步数
-    n_envs: int = 32  # 并行环境数量
+    total_timesteps: int = 5_000_000  # 总训练步数
+    rollout_steps: int = 512  # 每次rollout的步数
+    n_envs: int = 8  # 并行环境数量
     
     # PPO 超参数
     gamma: float = 0.99  # 折扣因子
     gae_lambda: float = 0.95  # GAE lambda参数
-    clip_coef: float = 0.1  # PPO clip系数
-    update_epochs: int = 4  # 每次更新时的epoch数
-    minibatch_size: int = 2048  # 小批次大小
+    clip_coef: float = 0.2  # PPO clip系数
+    update_epochs: int = 10  # 每次更新时的epoch数
+    minibatch_size: int = 256  # 小批次大小
     
     # 损失函数权重
     vf_coef: float = 0.5  # 价值函数损失权重
-    ent_coef: float = 0.01  # 熵损失权重
+    ent_coef: float = 0.02  # 熵损失权重
     max_grad_norm: float = 0.5  # 梯度裁剪阈值
     
     # 优化器参数
-    learning_rate: float = 2.5e-4  # 学习率
+    learning_rate: float = 1e-4  # 学习率
     
     # 环境预处理参数
     frame_stack: int = 4  # 帧堆叠数量
@@ -79,23 +79,39 @@ def set_seed(seed: int) -> None:
         torch.cuda.manual_seed_all(seed)
 
 
+class SkipFrame(gym.Wrapper):
+    def __init__(self, env, skip):
+        super().__init__(env)
+        self._skip = skip
+
+    def step(self, action):
+        total_reward = 0.0
+        done = False
+        truncated = False
+        info = {}
+        for i in range(self._skip):
+            # 因为是在 CompatibilityWrapper 之后应用，这里接收5个返回值
+            obs, reward, terminated, truncated, info = self.env.step(action)
+            total_reward += reward
+            done = terminated or truncated
+            if done:
+                break
+        return obs, total_reward, terminated, truncated, info
+
+
 # ---------------------------
 # 环境创建函数
 # ---------------------------
 def make_env(config: PPOConfig) -> Callable[[], gym.Env]:
     """创建环境的工厂函数"""
     def _thunk() -> gym.Env:
-        # 创建基础环境
+        # 1. 创建基础环境 (Old Gym)
         env = gym_super_mario_bros.make("SuperMarioBros-1-1-v3")
         
-        # 检查并包装 time_limit wrapper 内部的底层环境
-        # gym.wrappers.time_limit 期望5个值，但底层环境返回4个值
+        # 2. 包装 TimeLimit 底层 (处理 gym.wrappers.time_limit 兼容性)
         import gym.wrappers.time_limit as time_limit_module
-        
         if hasattr(env, 'env') and isinstance(env, time_limit_module.TimeLimit):
-            # 如果环境是 TimeLimit wrapper，包装它的底层环境
             class BaseCompatibilityWrapper(gym.Env):
-                """底层兼容性包装器，确保返回5个值"""
                 def __init__(self, env):
                     self.env = env
                     self.observation_space = env.observation_space
@@ -111,82 +127,47 @@ def make_env(config: PPOConfig) -> Callable[[], gym.Env]:
                             result = self.env.reset()
                     except TypeError:
                         result = self.env.reset()
-                    
                     if isinstance(result, tuple):
-                        if len(result) == 2:
-                            return result
-                        elif len(result) == 1:
-                            return result[0], {}
-                        else:
-                            return result[0], result[1] if len(result) > 1 else {}
-                    else:
-                        return result, {}
+                        return result
+                    return result, {}
                 
                 def step(self, action):
                     result = self.env.step(action)
-                    # 确保返回5个值
                     if len(result) == 4:
                         obs, reward, done, info = result
                         truncated = bool(info.get('TimeLimit.truncated', False)) if done else False
-                        terminated = bool(done) and not truncated
-                        return obs, reward, terminated, truncated, info
-                    elif len(result) == 5:
-                        obs, reward, terminated, truncated, info = result
-                        return obs, reward, bool(terminated), bool(truncated), info
-                    else:
-                        raise ValueError(f"Unexpected step result length: {len(result)}")
+                        return obs, reward, bool(done) and not truncated, truncated, info
+                    return result
                 
-                def render(self):
-                    return self.env.render()
-                
-                def close(self):
-                    return self.env.close()
+                def render(self): return self.env.render()
+                def close(self): return self.env.close()
             
-            # 包装 time_limit 的底层环境
             env.env = BaseCompatibilityWrapper(env.env)
         
-        # 应用动作空间包装器（简化动作空间）
+        # 3. 应用动作空间包装器 (Old Gym) -> 此时 env 依然是 Old Gym 类型
         env = JoypadSpace(env, SIMPLE_MOVEMENT)
         
-        # 创建兼容性包装器，确保 JoypadSpace 被识别为 gymnasium.Env
-        # 注意：需要确保观察空间和动作空间都是 gymnasium 类型
+        # 4. === 关键修正 === 
+        # 必须先将环境转换为 Gymnasium 类型，才能使用后续的 Gymnasium Wrappers
+        # =================================================================
         class GymnasiumCompatibilityWrapper(gym.Env):
             """确保环境被识别为 gymnasium.Env"""
             def __init__(self, env):
                 self.env = env
-                
-                # 转换观察空间为 gymnasium.Box 类型
+                # 转换观察空间
                 if not isinstance(env.observation_space, spaces.Box):
-                    # 如果观察空间不是 Box，尝试获取实际的观察空间
                     obs_space = env.observation_space
-                    if hasattr(obs_space, 'shape'):
-                        # 创建一个 Box 空间
-                        self.observation_space = spaces.Box(
-                            low=0, 
-                            high=255, 
-                            shape=obs_space.shape, 
-                            dtype=obs_space.dtype if hasattr(obs_space, 'dtype') else np.uint8
-                        )
-                    else:
-                        self.observation_space = env.observation_space
+                    self.observation_space = spaces.Box(
+                        low=0, high=255, shape=obs_space.shape, 
+                        dtype=obs_space.dtype if hasattr(obs_space, 'dtype') else np.uint8
+                    )
                 else:
                     self.observation_space = env.observation_space
                 
-                # 转换动作空间为 gymnasium.Discrete 类型
-                # 检查是否是旧版 gym 的 Discrete 空间
+                # 转换动作空间
                 action_space = env.action_space
-                if hasattr(action_space, '__class__'):
-                    class_name = action_space.__class__.__name__
-                    module_name = action_space.__class__.__module__
-                    
-                    # 如果是旧版 gym 的 Discrete，转换为 gymnasium 的 Discrete
-                    if 'gym.spaces' in module_name or 'gymnasium.spaces' not in module_name:
-                        if class_name == 'Discrete':
-                            self.action_space = spaces.Discrete(action_space.n)
-                        else:
-                            self.action_space = action_space
-                    else:
-                        self.action_space = action_space
+                if hasattr(action_space, 'n'):
+                    self.action_space = spaces.Discrete(action_space.n)
                 else:
                     self.action_space = action_space
                 
@@ -194,90 +175,53 @@ def make_env(config: PPOConfig) -> Callable[[], gym.Env]:
                 self.render_mode = getattr(env, 'render_mode', None)
             
             def reset(self, seed=None, options=None):
-                # 处理不同版本的 reset 返回值
                 try:
-                    if seed is not None:
-                        result = self.env.reset(seed=seed)
-                    else:
-                        result = self.env.reset()
-                except TypeError:
-                    # 如果环境不支持 seed 参数
-                    result = self.env.reset()
+                    if seed is not None: result = self.env.reset(seed=seed)
+                    else: result = self.env.reset()
+                except TypeError: result = self.env.reset()
                 
-                # 确保返回 (obs, info) 元组
                 if isinstance(result, tuple):
-                    if len(result) == 2:
-                        return result
-                    elif len(result) == 1:
-                        return result[0], {}
-                    else:
-                        return result[0], result[1] if len(result) > 1 else {}
-                else:
-                    # 如果只返回观察值，添加空的 info
-                    return result, {}
+                    if len(result) == 2: return result
+                    return result[0], {}
+                return result, {}
             
             def step(self, action):
-                try:
-                    result = self.env.step(action)
-                except ValueError as e:
-                    # 如果内部环境返回4个值但被期望5个值，捕获并处理
-                    # 这种情况不应该发生，但为了安全起见
-                    raise e
-                
-                # 确保返回5个值（Gymnasium API）
-                # 处理旧版 gym 返回4个值的情况
+                result = self.env.step(action)
                 if len(result) == 4:
                     obs, reward, done, info = result
-                    # 检查是否是时间限制导致的终止
-                    # 旧版 gym 的 TimeLimit wrapper 会在 info 中设置 'TimeLimit.truncated'
                     truncated = bool(info.get('TimeLimit.truncated', False)) if done else False
-                    terminated = bool(done) and not truncated
-                    return obs, reward, terminated, truncated, info
-                elif len(result) == 5:
-                    obs, reward, terminated, truncated, info = result
-                    # 确保返回值是正确的类型（bool）
-                    return obs, reward, bool(terminated), bool(truncated), info
-                else:
-                    raise ValueError(f"Unexpected step result length: {len(result)}, got: {result}")
+                    return obs, reward, bool(done) and not truncated, truncated, info
+                return result
             
-            def render(self):
-                return self.env.render()
-            
-            def close(self):
-                return self.env.close()
+            def render(self): return self.env.render()
+            def close(self): return self.env.close()
         
+        # 转换发生在这里
         env = GymnasiumCompatibilityWrapper(env)
         
-        # 应用 Gymnasium wrapper
-        # 注意：RecordEpisodeStatistics 应该在图像处理之前应用
-        env = RecordEpisodeStatistics(env)  # 记录episode统计信息
+        # 5. === 现在可以安全地应用 Gymnasium Wrappers 了 ===
         
-        # 确保观察空间是 Box 类型后再应用 GrayscaleObservation
+        # SkipFrame 放在兼容性转换之后
+        env = SkipFrame(env, skip=4)
+        
+        env = RecordEpisodeStatistics(env)
+        
         if isinstance(env.observation_space, spaces.Box):
-            env = GrayscaleObservation(env, keep_dim=False)  # 转换为灰度图
-        else:
-            raise ValueError(f"观察空间类型不正确: {type(env.observation_space)}，期望 Box 类型")
-        env = ResizeObservation(env, (config.frame_size, config.frame_size))  # 调整大小
+            env = GrayscaleObservation(env, keep_dim=False)
         
-        # 创建自定义归一化 wrapper（因为 TransformObservation API 在新版本中变化）
+        env = ResizeObservation(env, (config.frame_size, config.frame_size))
+        
         class NormalizeObservation(ObservationWrapper):
-            """将观察值归一化到 [0, 1]"""
             def __init__(self, env):
                 super().__init__(env)
-                # 更新观察空间
-                if isinstance(env.observation_space, spaces.Box):
-                    self.observation_space = spaces.Box(
-                        low=0.0,
-                        high=1.0,
-                        shape=env.observation_space.shape,
-                        dtype=np.float32
-                    )
-            
+                self.observation_space = spaces.Box(
+                    low=0.0, high=1.0, shape=env.observation_space.shape, dtype=np.float32
+                )
             def observation(self, obs):
                 return obs.astype(np.float32) / 255.0
         
-        env = NormalizeObservation(env)  # 归一化到[0,1]
-        env = FrameStackObservation(env, stack_size=config.frame_stack)  # 帧堆叠
+        env = NormalizeObservation(env)
+        env = FrameStackObservation(env, stack_size=config.frame_stack)
         
         return env
     
@@ -287,29 +231,36 @@ def make_env(config: PPOConfig) -> Callable[[], gym.Env]:
 # ---------------------------
 # 神经网络模型
 # ---------------------------
+def layer_init(layer, std=np.sqrt(2), bias_const=0.0):
+    torch.nn.init.orthogonal_(layer.weight, std)
+    torch.nn.init.constant_(layer.bias, bias_const)
+    return layer
+
+
 class MarioCNN(nn.Module):
     """用于处理Mario游戏图像的CNN网络"""
-    
+
     def __init__(self, action_dim: int, frame_stack: int = 4):
         super().__init__()
         # 卷积层：处理图像特征
         self.conv = nn.Sequential(
-            nn.Conv2d(frame_stack, 32, kernel_size=8, stride=4),
+            layer_init(nn.Conv2d(frame_stack, 32, kernel_size=8, stride=4)),
             nn.ReLU(),
-            nn.Conv2d(32, 64, kernel_size=4, stride=2),
+            layer_init(nn.Conv2d(32, 64, kernel_size=4, stride=2)),
             nn.ReLU(),
-            nn.Conv2d(64, 64, kernel_size=3, stride=1),
+            layer_init(nn.Conv2d(64, 64, kernel_size=3, stride=1)),
             nn.ReLU(),
         )
         # 全连接层
         self.fc = nn.Sequential(
-            nn.Linear(64 * 7 * 7, 512),
+            layer_init(nn.Linear(64 * 7 * 7, 512)),
             nn.ReLU(),
         )
-        # 策略头（输出动作概率）
-        self.policy_head = nn.Linear(512, action_dim)
-        # 价值头（输出状态价值）
-        self.value_head = nn.Linear(512, 1)
+        # 策略头（输出动作概率）的 std 通常设为 0.01，这有助于在训练初期保持随机探索
+        self.policy_head = layer_init(nn.Linear(512, action_dim), std=0.01)
+        # 价值头（输出状态价值）的 std 设为 1
+        self.value_head = layer_init(nn.Linear(512, 1), std=1)
+
     
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
