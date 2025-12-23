@@ -6,6 +6,8 @@ PPO (Proximal Policy Optimization) 算法训练超级马里奥智能体
 
 import os
 import random
+import glob  # 用于查找文件
+import re    # 用于解析文件名
 from dataclasses import dataclass
 from typing import Callable, Tuple
 
@@ -38,7 +40,7 @@ from tqdm import tqdm
 class PPOConfig:
     """PPO 算法配置参数"""
     # 训练参数
-    total_timesteps: int = 5_000_000  # 总训练步数
+    total_timesteps: int = 10_000_000  # 总训练步数
     rollout_steps: int = 512  # 每次rollout的步数
     n_envs: int = 8  # 并行环境数量
     
@@ -407,7 +409,7 @@ class RolloutBuffer:
 
 
 # ---------------------------
-# 训练函数
+# 训练函数 (支持断点续训)
 # ---------------------------
 def train(config: PPOConfig) -> None:
     """主训练函数"""
@@ -415,6 +417,9 @@ def train(config: PPOConfig) -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"使用设备: {device}")
     
+    # 创建检查点目录
+    os.makedirs(config.ckpt_dir, exist_ok=True)
+
     # 创建并行环境
     # envs = SyncVectorEnv([make_env(config) for _ in range(config.n_envs)])
     envs = AsyncVectorEnv(
@@ -429,15 +434,60 @@ def train(config: PPOConfig) -> None:
     agent = PPOAgent(envs.single_action_space.n, config, device)
     buffer = RolloutBuffer(config, obs_shape, device)
     
-    # 创建检查点目录
-    os.makedirs(config.ckpt_dir, exist_ok=True)
-    
     # 计算总更新次数
     total_updates = config.total_timesteps // (config.rollout_steps * config.n_envs)
     global_step = 0
+    start_update = 0
     
+    # 断点续训逻辑：检查是否存在已有模型
+    # 查找符合 ppo_mario_{数字}.pt 格式的文件
+    pattern = re.compile(r"ppo_mario_(\d+)\.pt")
+    checkpoints = []
+    
+    for filename in os.listdir(config.ckpt_dir):
+        match = pattern.match(filename)
+        if match:
+            # 存储 (update_number, filename)
+            checkpoints.append((int(match.group(1)), filename))
+            
+    if checkpoints:
+        # 按数字大小排序，取最大的（最新的）
+        latest_update_idx, latest_ckpt_name = max(checkpoints, key=lambda x: x[0])
+        load_path = os.path.join(config.ckpt_dir, latest_ckpt_name)
+        
+        print(f"\n[INFO] 发现已有检查点: {load_path}")
+        try:
+            checkpoint = torch.load(load_path, map_location=device)
+            
+            # 加载模型权重
+            agent.model.load_state_dict(checkpoint["model_state_dict"])
+            # 加载优化器状态 (这对继续训练至关重要)
+            agent.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+            
+            # 恢复步数信息
+            global_step = checkpoint.get("global_step", 0)
+            
+            # 确定从第几次 update 开始
+            # 如果保存的文件名数字是 update 次数，我们从下一次开始
+            start_update = latest_update_idx 
+            
+            print(f"[INFO] 成功加载模型！")
+            print(f"[INFO] 恢复至 Global Step: {global_step}, Update: {start_update}/{total_updates}")
+            
+        except Exception as e:
+            print(f"[ERROR] 加载检查点失败: {e}")
+            print("[INFO] 将从头开始训练。")
+    else:
+        print("\n[INFO] 未发现检查点，从头开始训练。")
+
+
     # 训练循环
-    progress = tqdm(range(total_updates), desc="PPO Mario", ncols=120)
+    if start_update >= total_updates:
+        print("训练已达到设定的总步数。如需继续训练，请增加 total_timesteps。")
+        envs.close()
+        return
+
+    progress = tqdm(range(start_update, total_updates), desc="PPO Mario", ncols=120, initial=start_update, total=total_updates)
     for update in progress:
         # 收集rollout数据
         for step in range(config.rollout_steps):
@@ -525,19 +575,32 @@ def train(config: PPOConfig) -> None:
                 agent.optimizer.step()
         
         # 保存检查点
-        if (update + 1) % config.save_interval == 0:
-            ckpt_path = os.path.join(config.ckpt_dir, f"ppo_mario_{update+1}.pt")
+        current_update_idx = update + 1
+        if current_update_idx % config.save_interval == 0:
+            ckpt_path = os.path.join(config.ckpt_dir, f"ppo_mario_{current_update_idx}.pt")
             torch.save(
                 {
                     "model_state_dict": agent.model.state_dict(),
                     "optimizer_state_dict": agent.optimizer.state_dict(),
                     "config": config,
                     "global_step": global_step,
+                    "update_idx": current_update_idx
                 },
                 ckpt_path,
             )
-            print(f"\n检查点已保存: {ckpt_path}")
+            # print(f"\n检查点已保存: {ckpt_path}")
     
+    # 训练结束保存最后的模型
+    final_path = os.path.join(config.ckpt_dir, f"ppo_mario_final.pt")
+    torch.save(
+        {
+            "model_state_dict": agent.model.state_dict(),
+            "optimizer_state_dict": agent.optimizer.state_dict(),
+            "config": config,
+            "global_step": global_step,
+        },
+        final_path
+    )
     envs.close()
     print("\n训练完成！")
 
